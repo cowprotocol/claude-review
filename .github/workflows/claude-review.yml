@@ -34,7 +34,7 @@ on:
           run to the default-branch tip, which does not satisfy branch protection.
           PRs skipped for an unlisted bot author or the `skip-claude-review`
           label get a `success` status, so they are not blocked. A `synchronize`
-          or `reopened` event does not start a review: the new head gets
+          or `reopened` event does not start a review: the PR head gets
           `success` if the newest Claude review succeeded. Add these types to
           the caller's `pull_request` trigger to keep the status after a push.
         type: boolean
@@ -111,9 +111,9 @@ jobs:
 
   review:
     needs: authorize
-    # When `post_review_status` is on, the status job handles `synchronize`
-    # and `reopened`. Change this condition and the `if:` of the status step
-    # "Find the result of the newest review" together.
+    # When `post_review_status` is on, the status job, not this job, runs on
+    # `synchronize` and `reopened`. Change this condition and the `if:` of the
+    # status step "Find the result of the newest review" together.
     if: >-
       needs.authorize.outputs.allowed == 'true' &&
       !(
@@ -205,7 +205,7 @@ jobs:
         run: |
           marker="<!-- claude-review-explainer -->"
           # Only post once per PR; retriggers just re-run the review, no new comment.
-          # Only a comment from this workflow counts: any user can comment on a PR.
+          # Only a comment from github-actions[bot] counts: any user can comment on a PR.
           if gh api --paginate "repos/$REPO/issues/$PR/comments" \
             --jq '.[] | select(.user.login == "github-actions[bot]") | .body' | grep -qF "$marker"; then
             exit 0
@@ -302,8 +302,8 @@ jobs:
             -f description="Claude review skipped (bot or skip-claude-review label)" -f target_url="$RUN_URL"
 
       # The result is recorded before a status is posted. If the record fails,
-      # no status is posted and the PR stays blocked. In the opposite order, an
-      # old `success` record can stay after a failed review.
+      # no status is posted and the PR head keeps the status that it has. In the
+      # opposite order, an old `success` record can stay after a failed review.
       - name: Record the review result
         id: record
         if: needs.review.result != 'skipped'
@@ -315,7 +315,7 @@ jobs:
             success) state=success ;;
             *) state=failure ;;
           esac
-          # Only a comment from this workflow counts: any user can comment on a PR.
+          # Only a comment from github-actions[bot] counts: any user can comment on a PR.
           comment_id=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
             --jq '.[] | select(.user.login == "github-actions[bot]") | select(.body | contains("<!-- claude-review-explainer -->")) | .id' \
             | sed -n 1p)
@@ -382,9 +382,9 @@ jobs:
           gh api "repos/$REPO/statuses/$live_sha" -X POST \
             -f context='review' -f state="$STATE" -f description="$description" -f target_url="$RUN_URL"
 
-      # A push does not start a review (see the `if:` of the review job; change
-      # the two conditions together). The new PR head gets `success` if the
-      # newest review succeeded.
+      # A push or a reopen does not start a review (see the `if:` of the review
+      # job; change the two conditions together). The PR head gets `success` if
+      # the newest review succeeded.
       - name: Find the result of the newest review
         id: newest
         if: >-
@@ -393,7 +393,7 @@ jobs:
           contains(fromJSON('["synchronize", "reopened"]'), github.event.action)
         run: |
           set -euo pipefail
-          # Only a comment from this workflow counts: any user can comment on a PR.
+          # Only a comment from github-actions[bot] counts: any user can comment on a PR.
           comment_id=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
             --jq '.[] | select(.user.login == "github-actions[bot]") | select(.body | contains("<!-- claude-review-explainer -->")) | .id' \
             | sed -n 1p)
@@ -412,7 +412,7 @@ jobs:
           echo "state=${record%% *}" >> "$GITHUB_OUTPUT"
           echo "url=${record#* }" >> "$GITHUB_OUTPUT"
 
-      - name: Post the newest review result on PR head
+      - name: Post the newest review result on the PR head
         if: steps.newest.outputs.state == 'success'
         env:
           REVIEW_URL: ${{ steps.newest.outputs.url }}
