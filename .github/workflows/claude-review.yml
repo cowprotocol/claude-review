@@ -416,9 +416,10 @@ jobs:
             echo "The PR head did not change during the review."
             exit 0
           fi
-          # A description that ends with "on an earlier commit" shows a copy from
-          # an earlier review. This review is newer, so its result replaces it.
-          current=$(gh api "repos/$REPO/commits/$live_sha/status" \
+          # A description that ends with "on an earlier commit" is a copy. The
+          # result of this review replaces a copy, but not the status of a review
+          # of this head.
+          current=$(gh api "repos/$REPO/commits/$live_sha/status?per_page=100" \
             --jq '.statuses[] | select(.context == "review") | .description')
           case "$current" in
             '' | *'on an earlier commit') ;;
