@@ -302,9 +302,10 @@ jobs:
           echo "The explainer comment: ${comment_id:-none}"
           echo "comment_id=$comment_id" >> "$GITHUB_OUTPUT"
 
-      # Record the result before any post. If this step fails, the later steps are
-      # skipped and the PR head keeps the status that it has. In the opposite order,
-      # a failed record can keep an old `success` result, which a later push copies.
+      # Record the result before the steps that post it. If this step fails,
+      # the later steps are skipped and the PR head keeps the status that it
+      # has. In the opposite order, if a post step fails, this step is skipped.
+      # Then a later push can copy an old `success` result.
       - name: Record the review result
         if: needs.review.result != 'skipped'
         env:
