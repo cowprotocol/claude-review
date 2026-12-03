@@ -84,8 +84,9 @@ jobs:
       contents: read
     outputs:
       allowed: ${{ steps.check.outputs.allowed }}
-      # When `post_review_status` is on, a push or a reopen does not start a
-      # review. The status job copies the recorded result to the new PR head.
+      # When `post_review_status` is on, a `synchronize` or `reopened` event
+      # does not start a review. The status job gives the PR head `success` if
+      # the newest recorded result is `success`.
       copy_result: ${{ inputs.post_review_status && github.event_name == 'pull_request' && contains(fromJSON('["synchronize", "reopened"]'), github.event.action) }}
     steps:
       - id: check
@@ -265,7 +266,7 @@ jobs:
     # job runs only when the review job ran.
     if: >-
       always() && inputs.post_review_status && (
-        (github.event_name == 'pull_request' && !github.event.pull_request.draft) ||
+        (github.event_name == 'pull_request' && github.event.pull_request.draft == false) ||
         (github.event_name == 'issue_comment' && needs.review.result != 'skipped'))
     runs-on: ubuntu-latest
     permissions:
@@ -280,9 +281,9 @@ jobs:
       REVIEW_STATE: ${{ needs.review.result == 'success' && 'success' || 'failure' }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
-      # PRs that the authorize job skips (unlisted bots, the
-      # `skip-claude-review` label) must not be blocked.
-      - name: Post skipped status
+      # The authorize job skips PRs from unlisted bots and PRs with the
+      # `skip-claude-review` label. These PRs must not be blocked.
+      - name: Post the skipped status on the PR head
         if: needs.authorize.result == 'skipped'
         run: |
           gh api "repos/$REPO/statuses/$HEAD_SHA" -X POST \
@@ -301,8 +302,9 @@ jobs:
           echo "The explainer comment: ${comment_id:-none}"
           echo "comment_id=$comment_id" >> "$GITHUB_OUTPUT"
 
-      # Record before any post. If the record fails, the later steps are skipped
-      # and the PR head keeps the status that it has.
+      # Record the result before any post. If this step fails, the later steps are
+      # skipped and the PR head keeps the status that it has. In the opposite order,
+      # a failed record can keep an old `success` result, which a later push copies.
       - name: Record the review result
         if: needs.review.result != 'skipped'
         env:
@@ -364,8 +366,8 @@ jobs:
           gh api "repos/$REPO/statuses/$LIVE_SHA" -X POST \
             -f context='review' -f state="$REVIEW_STATE" -f description="$DESCRIPTION" -f target_url="$RUN_URL"
 
-      # On a push or a reopen, the PR head gets `success` if the newest review
-      # succeeded.
+      # On a `synchronize` or `reopened` event, the PR head gets `success` if
+      # the newest review succeeded.
       - name: Find the result of the newest review
         id: newest
         if: needs.authorize.result == 'success' && needs.authorize.outputs.copy_result == 'true'
