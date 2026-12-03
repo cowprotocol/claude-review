@@ -84,6 +84,9 @@ jobs:
       contents: read
     outputs:
       allowed: ${{ steps.check.outputs.allowed }}
+      # When `post_review_status` is on, a push or a reopen does not start a
+      # review. The status job copies the recorded result to the new PR head.
+      copy_result: ${{ inputs.post_review_status && github.event_name == 'pull_request' && contains(fromJSON('["synchronize", "reopened"]'), github.event.action) }}
     steps:
       - id: check
         env:
@@ -111,16 +114,7 @@ jobs:
 
   review:
     needs: authorize
-    # When `post_review_status` is on, the status job, not this job, runs on
-    # `synchronize` and `reopened`. Change this condition and the `if:` of the
-    # status step "Find the result of the newest review" together.
-    if: >-
-      needs.authorize.outputs.allowed == 'true' &&
-      !(
-        inputs.post_review_status &&
-        github.event_name == 'pull_request' &&
-        contains(fromJSON('["synchronize", "reopened"]'), github.event.action)
-      )
+    if: needs.authorize.outputs.allowed == 'true' && needs.authorize.outputs.copy_result != 'true'
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 30
     permissions:
@@ -270,16 +264,9 @@ jobs:
     # Each comment on a PR starts the calling workflow. On issue_comment, this
     # job runs only when the review job ran.
     if: >-
-      always() && inputs.post_review_status &&
-      (
-        (
-          github.event_name == 'pull_request' &&
-          github.event.pull_request.draft == false
-        ) || (
-          github.event_name == 'issue_comment' &&
-          needs.review.result != 'skipped'
-        )
-      )
+      always() && inputs.post_review_status && (
+        (github.event_name == 'pull_request' && !github.event.pull_request.draft) ||
+        (github.event_name == 'issue_comment' && needs.review.result != 'skipped'))
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write
@@ -290,13 +277,11 @@ jobs:
       PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
       # The PR head of a pull_request event. Empty on issue_comment.
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      # The state of the `review` status for the result of the review job. All
-      # results other than `success` give `failure`.
       REVIEW_STATE: ${{ needs.review.result == 'success' && 'success' || 'failure' }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
-      # The authorize job skips PRs from unlisted bots and PRs with the
-      # `skip-claude-review` label. These PRs must not be blocked.
+      # PRs that the authorize job skips (unlisted bots, the
+      # `skip-claude-review` label) must not be blocked.
       - name: Post skipped status
         if: needs.authorize.result == 'skipped'
         run: |
@@ -316,11 +301,8 @@ jobs:
           echo "The explainer comment: ${comment_id:-none}"
           echo "comment_id=$comment_id" >> "$GITHUB_OUTPUT"
 
-      # The result is recorded before a status is posted. If the record fails,
-      # no status is posted and the PR head keeps the status that it has. In the
-      # opposite order, an old `success` record can stay after a failed review.
-      # The `if:` of the post steps has no status function, thus a post step
-      # runs only when all the steps before it are successful.
+      # Record before any post. If the record fails, the later steps are skipped
+      # and the PR head keeps the status that it has.
       - name: Record the review result
         if: needs.review.result != 'skipped'
         env:
@@ -346,7 +328,7 @@ jobs:
           echo "The live PR head: $sha"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
-      - name: Post review status on PR head
+      - name: Post the review result on the PR head
         if: needs.review.result != 'skipped'
         env:
           # An issue_comment event has no PR head, so the live PR head gets the status.
@@ -356,10 +338,9 @@ jobs:
           gh api "repos/$REPO/statuses/$TARGET_SHA" -X POST \
             -f context='review' -f state="$REVIEW_STATE" -f description="$DESCRIPTION" -f target_url="$RUN_URL"
 
-      # A push while the review runs makes a new PR head. This step gives that
-      # head the result of this review, if the head has no review status or only
-      # a status copied from an earlier commit.
-      - name: Post review status on the live PR head
+      # A push during the review makes a new PR head. That head gets the result
+      # of this review if it has no review status or only a copied status.
+      - name: Post the review result on the live PR head
         if: >-
           needs.review.result != 'skipped' &&
           github.event_name == 'pull_request' &&
@@ -383,15 +364,11 @@ jobs:
           gh api "repos/$REPO/statuses/$LIVE_SHA" -X POST \
             -f context='review' -f state="$REVIEW_STATE" -f description="$DESCRIPTION" -f target_url="$RUN_URL"
 
-      # A push or a reopen does not start a review (see the `if:` of the review
-      # job; change the two conditions together). The PR head gets `success` if
-      # the newest review succeeded.
+      # On a push or a reopen, the PR head gets `success` if the newest review
+      # succeeded.
       - name: Find the result of the newest review
         id: newest
-        if: >-
-          needs.authorize.result == 'success' &&
-          github.event_name == 'pull_request' &&
-          contains(fromJSON('["synchronize", "reopened"]'), github.event.action)
+        if: needs.authorize.result == 'success' && needs.authorize.outputs.copy_result == 'true'
         env:
           COMMENT_ID: ${{ steps.explainer.outputs.comment_id }}
         run: |
@@ -408,10 +385,12 @@ jobs:
             exit 0
           fi
           echo "The newest review result: $record"
-          echo "state=${record%% *}" >> "$GITHUB_OUTPUT"
-          echo "url=${record#* }" >> "$GITHUB_OUTPUT"
+          state=$(cut -d ' ' -f 1 <<< "$record")
+          url=$(cut -d ' ' -f 2- <<< "$record")
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
 
-      - name: Post the newest review result on the PR head
+      - name: Post the recorded result on the PR head
         if: steps.newest.outputs.state == 'success'
         env:
           REVIEW_URL: ${{ steps.newest.outputs.url }}
