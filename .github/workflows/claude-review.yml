@@ -35,9 +35,8 @@ on:
           PRs skipped for an unlisted bot author or the `skip-claude-review`
           label get a `success` status, so they are not blocked. A `synchronize`
           or `reopened` event does not start a review: the new head gets
-          `success` if the newest Claude review finished and its workflow run
-          succeeded. Add these types to the caller's `pull_request` trigger to
-          keep the status after a push.
+          `success` if the newest Claude review succeeded. Add these types to
+          the caller's `pull_request` trigger to keep the status after a push.
         type: boolean
         default: false
       allowed_bots:
@@ -110,99 +109,11 @@ jobs:
           fi
           echo "allowed=$allowed" >> "$GITHUB_OUTPUT"
 
-  skipped-status:
-    needs: authorize
-    if: >-
-      always() && inputs.post_review_status &&
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.draft == false &&
-      needs.authorize.result == 'skipped'
-    runs-on: ubuntu-latest
-    permissions:
-      statuses: write
-    steps:
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          gh api "repos/$REPO/statuses/$HEAD_SHA" -X POST \
-            -f context='review' -f state=success \
-            -f description="Claude review skipped (bot or skip-claude-review label)" -f target_url="$RUN_URL"
-
-  # On `synchronize` and `reopened`, the review job does not run. This job
-  # gives the new PR head `success` if the newest Claude review finished and
-  # its workflow run succeeded.
-  push-status:
-    needs: authorize
-    if: >-
-      inputs.post_review_status &&
-      github.event_name == 'pull_request' &&
-      contains(fromJSON('["synchronize", "reopened"]'), github.event.action)
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      pull-requests: read
-      statuses: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      REPO: ${{ github.repository }}
-      PR_NUMBER: ${{ github.event.pull_request.number }}
-      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-    steps:
-      - name: Find the newest finished Claude review
-        id: last-review
-        run: |
-          set -euo pipefail
-          # --jq runs on each page and the pages are oldest first, so the last
-          # line is the first line of the newest claude[bot] comment.
-          header=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
-            --jq '.[] | select(.user.login == "claude[bot]") | .body | split("\n")[0]' \
-            | tail -n 1)
-          case "$header" in
-            '**Claude finished'*) ;;
-            *)
-              echo "The newest claude[bot] comment does not show a finished review."
-              exit 0 ;;
-          esac
-          job_url=$(printf '%s\n' "$header" | sed -n 's/.*\[View job\](\([^)]*\)).*/\1/p')
-          if [ -z "$job_url" ]; then
-            echo "The finished review has no View job link."
-            exit 0
-          fi
-          echo "job_url=$job_url" >> "$GITHUB_OUTPUT"
-
-      - name: Check the result of that review run
-        id: last-run
-        if: steps.last-review.outputs.job_url != ''
-        env:
-          JOB_URL: ${{ steps.last-review.outputs.job_url }}
-        run: |
-          set -euo pipefail
-          run_id=${JOB_URL##*/actions/runs/}
-          case "$run_id" in
-            '' | *[!0-9]*)
-              echo "The View job link has no run ID: $JOB_URL"
-              exit 0 ;;
-          esac
-          conclusion=$(gh api "repos/$REPO/actions/runs/$run_id" --jq '.conclusion // ""')
-          echo "Run $run_id has the conclusion '$conclusion'."
-          echo "conclusion=$conclusion" >> "$GITHUB_OUTPUT"
-
-      - name: Post review status on PR head
-        if: steps.last-run.outputs.conclusion == 'success'
-        env:
-          JOB_URL: ${{ steps.last-review.outputs.job_url }}
-        run: |
-          gh api "repos/$REPO/statuses/$HEAD_SHA" -X POST \
-            -f context='review' -f state=success \
-            -f description="Claude review completed on an earlier commit" -f target_url="$JOB_URL"
-
   review:
     needs: authorize
-    # When `post_review_status` is on, push-status handles `synchronize` and
-    # `reopened`. Change this condition and the push-status `if:` together.
+    # When `post_review_status` is on, the status job handles `synchronize`
+    # and `reopened`. Change this condition and the `if:` of the status step
+    # "Find the result of the newest review" together.
     if: >-
       needs.authorize.outputs.allowed == 'true' &&
       !(
@@ -218,7 +129,6 @@ jobs:
       issues: write
       id-token: write
       actions: read
-      statuses: write
     steps:
       # persist-credentials must stay true: the action runs `git fetch` in this
       # checkout and relies on the token left in the git config. No artifacts
@@ -256,11 +166,6 @@ jobs:
           if [ -n "$EXTRA" ]; then tools="$tools,$EXTRA"; fi
           echo "tools=$tools" >> "$GITHUB_OUTPUT"
 
-      # push-status reads the first line of the progress comment that this
-      # action posts as claude[bot]:
-      # `**Claude finished ...** —— [View job](<run URL>)`.
-      # Examine this line when you change the pin. If it changes, push-status
-      # posts no status, and each push blocks the PR until a new review.
       - id: claude
         uses: anthropics/claude-code-action@97c53473391bff1901034d4b454b5bac7ab7a029 # v1.0.239
         env:
@@ -288,8 +193,11 @@ jobs:
             the minimum needed to make a finding, and never reproduce a token, key,
             connection string or password in a comment.
 
+      # The status job writes the review result into this comment. The comment
+      # is not part of the review result, so an error here does not fail the job.
       - name: Post explainer (once per PR)
         if: always()
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -297,7 +205,9 @@ jobs:
         run: |
           marker="<!-- claude-review-explainer -->"
           # Only post once per PR; retriggers just re-run the review, no new comment.
-          if gh api --paginate "repos/$REPO/issues/$PR/comments" --jq '.[].body' | grep -qF "$marker"; then
+          # Only a comment from this workflow counts: any user can comment on a PR.
+          if gh api --paginate "repos/$REPO/issues/$PR/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]") | .body' | grep -qF "$marker"; then
             exit 0
           fi
           gh pr comment "$PR" --repo "$REPO" --body "$marker
@@ -352,53 +262,105 @@ jobs:
           gh pr comment "$PR_NUMBER" --repo "$REPO" --body "$msg" || echo "Could not post PR comment"
           exit 1
 
-      - name: Post review status on PR head
-        id: review-status
-        if: always() && inputs.post_review_status
+  # Posts every `review` commit status. The result of the newest review is
+  # kept in a hidden line of the explainer comment. Thus a push can give the
+  # new PR head that result without a new review.
+  status:
+    needs: [authorize, review]
+    # Each comment on a PR starts the calling workflow. On issue_comment, this
+    # job runs only when the review job ran.
+    if: >-
+      always() && inputs.post_review_status &&
+      (
+        (
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.draft == false
+        ) || (
+          github.event_name == 'issue_comment' &&
+          needs.review.result != 'skipped'
+        )
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      statuses: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+      # The PR head of a pull_request event. Empty on issue_comment.
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      # The authorize job skips PRs from unlisted bots and PRs with the
+      # `skip-claude-review` label. These PRs must not be blocked.
+      - name: Post skipped status
+        if: needs.authorize.result == 'skipped'
+        run: |
+          gh api "repos/$REPO/statuses/$HEAD_SHA" -X POST \
+            -f context='review' -f state=success \
+            -f description="Claude review skipped (bot or skip-claude-review label)" -f target_url="$RUN_URL"
+
+      # The result is recorded before a status is posted. If the record fails,
+      # no status is posted and the PR stays blocked. In the opposite order, an
+      # old `success` record can stay after a failed review.
+      - name: Record the review result
+        id: record
+        if: needs.review.result != 'skipped'
         env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          EVENT_NAME: ${{ github.event_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          EXEC_FILE: ${{ steps.claude.outputs.execution_file }}
-          CLAUDE_OUTCOME: ${{ steps.claude.outcome }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REVIEW_RESULT: ${{ needs.review.result }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            head_sha="$PR_HEAD_SHA"
-          else
-            head_sha=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.head.sha')
+          case "$REVIEW_RESULT" in
+            success) state=success ;;
+            *) state=failure ;;
+          esac
+          # Only a comment from this workflow counts: any user can comment on a PR.
+          comment_id=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
+            --jq '.[] | select(.user.login == "github-actions[bot]") | select(.body | contains("<!-- claude-review-explainer -->")) | .id' \
+            | sed -n 1p)
+          if [ -z "$comment_id" ]; then
+            echo "The PR has no explainer comment. The review result is not recorded."
+            echo "state=$state" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-          is_error=$(jq -r 'map(select(.type == "result")) | last | .is_error // false' "$EXEC_FILE" 2>/dev/null || echo false)
-          if [ "$CLAUDE_OUTCOME" = "success" ] && [ "$is_error" != "true" ]; then
-            state=success; desc="Claude review completed"
-          else
-            state=failure; desc="Claude review failed"
-          fi
-          gh api "repos/$REPO/statuses/$head_sha" -X POST \
-            -f context='review' -f state="$state" -f description="$desc" -f target_url="$RUN_URL"
+          # Replace the old result line with a new line at the end of the comment.
+          body=$(gh api "repos/$REPO/issues/comments/$comment_id" --jq '.body' \
+            | sed '/^<!-- claude-review-result: /d')
+          body=$(printf '%s\n\n%s' "$body" "<!-- claude-review-result: $state $RUN_URL -->")
+          gh api "repos/$REPO/issues/comments/$comment_id" -X PATCH -f body="$body"
           echo "state=$state" >> "$GITHUB_OUTPUT"
 
-      # A push while this review runs makes a new PR head. This step gives that
+      - name: Post review status on PR head
+        if: steps.record.outputs.state != ''
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          STATE: ${{ steps.record.outputs.state }}
+        run: |
+          set -euo pipefail
+          # An issue_comment event has no PR head, so the live PR head gets the status.
+          head_sha="$HEAD_SHA"
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            head_sha=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.head.sha')
+          fi
+          case "$STATE" in
+            success) description="Claude review completed" ;;
+            *) description="Claude review failed" ;;
+          esac
+          gh api "repos/$REPO/statuses/$head_sha" -X POST \
+            -f context='review' -f state="$STATE" -f description="$description" -f target_url="$RUN_URL"
+
+      # A push while the review runs makes a new PR head. This step gives that
       # head the result of this review, if the head has no review status or only
       # a status copied from an earlier commit.
       - name: Post review status on the live PR head
-        if: >-
-          always() && github.event_name == 'pull_request' &&
-          steps.review-status.outputs.state != ''
+        if: github.event_name == 'pull_request' && steps.record.outputs.state != ''
         env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          REVIEWED_SHA: ${{ github.event.pull_request.head.sha }}
-          STATE: ${{ steps.review-status.outputs.state }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          STATE: ${{ steps.record.outputs.state }}
         run: |
           set -euo pipefail
           live_sha=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.head.sha')
-          if [ "$live_sha" = "$REVIEWED_SHA" ]; then
+          if [ "$live_sha" = "$HEAD_SHA" ]; then
             echo "The PR head did not change during the review."
             exit 0
           fi
@@ -419,3 +381,42 @@ jobs:
           esac
           gh api "repos/$REPO/statuses/$live_sha" -X POST \
             -f context='review' -f state="$STATE" -f description="$description" -f target_url="$RUN_URL"
+
+      # A push does not start a review (see the `if:` of the review job; change
+      # the two conditions together). The new PR head gets `success` if the
+      # newest review succeeded.
+      - name: Find the result of the newest review
+        id: newest
+        if: >-
+          needs.authorize.result == 'success' &&
+          github.event_name == 'pull_request' &&
+          contains(fromJSON('["synchronize", "reopened"]'), github.event.action)
+        run: |
+          set -euo pipefail
+          # Only a comment from this workflow counts: any user can comment on a PR.
+          comment_id=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
+            --jq '.[] | select(.user.login == "github-actions[bot]") | select(.body | contains("<!-- claude-review-explainer -->")) | .id' \
+            | sed -n 1p)
+          if [ -z "$comment_id" ]; then
+            echo "The PR has no explainer comment, so it has no recorded review result."
+            exit 0
+          fi
+          record=$(gh api "repos/$REPO/issues/comments/$comment_id" --jq '.body' \
+            | sed -n 's/^<!-- claude-review-result: \([a-z]*\) \([^ ]*\) -->$/\1 \2/p' \
+            | tail -n 1)
+          if [ -z "$record" ]; then
+            echo "The explainer comment has no recorded review result."
+            exit 0
+          fi
+          echo "The newest review result: $record"
+          echo "state=${record%% *}" >> "$GITHUB_OUTPUT"
+          echo "url=${record#* }" >> "$GITHUB_OUTPUT"
+
+      - name: Post the newest review result on PR head
+        if: steps.newest.outputs.state == 'success'
+        env:
+          REVIEW_URL: ${{ steps.newest.outputs.url }}
+        run: |
+          gh api "repos/$REPO/statuses/$HEAD_SHA" -X POST \
+            -f context='review' -f state=success \
+            -f description="Claude review completed on an earlier commit" -f target_url="$REVIEW_URL"
