@@ -151,22 +151,8 @@ jobs:
       PR_NUMBER: ${{ github.event.pull_request.number }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
-      - name: Check for a review status on the PR head
-        id: head-status
-        run: |
-          set -euo pipefail
-          states=$(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/statuses?per_page=100" \
-            --jq '.[] | select(.context == "review") | .state')
-          if [ -n "$states" ]; then
-            echo "The PR head has a review status already."
-            echo "found=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "found=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Find the newest finished Claude review
         id: last-review
-        if: steps.head-status.outputs.found == 'false'
         run: |
           set -euo pipefail
           # --jq runs on each page and the pages are oldest first, so the last
