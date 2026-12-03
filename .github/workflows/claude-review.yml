@@ -35,8 +35,9 @@ on:
           PRs skipped for an unlisted bot author or the `skip-claude-review`
           label get a `success` status, so they are not blocked. A `synchronize`
           or `reopened` event does not start a review: the new head gets
-          `success` if the newest Claude review finished. Add these types to the
-          caller's `pull_request` trigger to keep the status after a push.
+          `success` if the newest Claude review finished and its workflow run
+          succeeded. Add these types to the caller's `pull_request` trigger to
+          keep the status after a push.
         type: boolean
         default: false
       allowed_bots:
@@ -131,7 +132,8 @@ jobs:
             -f description="Claude review skipped (bot or skip-claude-review label)" -f target_url="$RUN_URL"
 
   # On `synchronize` and `reopened`, the review job does not run. This job
-  # gives the new PR head `success` if the newest Claude review finished.
+  # gives the new PR head `success` if the newest Claude review finished and
+  # its workflow run succeeded.
   push-status:
     needs: authorize
     if: >-
@@ -140,6 +142,7 @@ jobs:
       contains(fromJSON('["synchronize", "reopened"]'), github.event.action)
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       pull-requests: read
       statuses: write
     env:
@@ -172,16 +175,37 @@ jobs:
             --jq '.[] | select(.user.login == "claude[bot]") | .body | split("\n")[0]' \
             | tail -n 1)
           case "$header" in
-            '**Claude finished'*)
-              job_url=$(printf '%s\n' "$header" | sed -n 's/.*\[View job\](\([^)]*\)).*/\1/p') ;;
+            '**Claude finished'*) ;;
             *)
-              echo "The newest Claude review did not finish."
-              job_url="" ;;
+              echo "The newest claude[bot] comment does not show a finished review."
+              exit 0 ;;
           esac
+          job_url=$(printf '%s\n' "$header" | sed -n 's/.*\[View job\](\([^)]*\)).*/\1/p')
+          if [ -z "$job_url" ]; then
+            echo "The finished review has no View job link."
+            exit 0
+          fi
           echo "job_url=$job_url" >> "$GITHUB_OUTPUT"
 
-      - name: Post review status on PR head
+      - name: Check the result of that review run
+        id: last-run
         if: steps.last-review.outputs.job_url != ''
+        env:
+          JOB_URL: ${{ steps.last-review.outputs.job_url }}
+        run: |
+          set -euo pipefail
+          run_id=${JOB_URL##*/actions/runs/}
+          case "$run_id" in
+            '' | *[!0-9]*)
+              echo "The View job link has no run ID: $JOB_URL"
+              exit 0 ;;
+          esac
+          conclusion=$(gh api "repos/$REPO/actions/runs/$run_id" --jq '.conclusion // ""')
+          echo "Run $run_id has the conclusion '$conclusion'."
+          echo "conclusion=$conclusion" >> "$GITHUB_OUTPUT"
+
+      - name: Post review status on PR head
+        if: steps.last-run.outputs.conclusion == 'success'
         env:
           JOB_URL: ${{ steps.last-review.outputs.job_url }}
         run: |
@@ -191,6 +215,8 @@ jobs:
 
   review:
     needs: authorize
+    # When `post_review_status` is on, push-status handles `synchronize` and
+    # `reopened`. Change this condition and the push-status `if:` together.
     if: >-
       needs.authorize.outputs.allowed == 'true' &&
       !(
@@ -244,10 +270,11 @@ jobs:
           if [ -n "$EXTRA" ]; then tools="$tools,$EXTRA"; fi
           echo "tools=$tools" >> "$GITHUB_OUTPUT"
 
-      # push-status reads the progress comment of this action: a finished review
-      # starts with `**Claude finished`. Examine that text when you change the
-      # pin. If the text changes, push-status posts no status and each push
-      # blocks the PR again.
+      # push-status reads the first line of the progress comment that this
+      # action posts as claude[bot]:
+      # `**Claude finished ...** —— [View job](<run URL>)`.
+      # Examine this line when you change the pin. If it changes, push-status
+      # posts no status, and each push blocks the PR until a new review.
       - id: claude
         uses: anthropics/claude-code-action@97c53473391bff1901034d4b454b5bac7ab7a029 # v1.0.239
         env:
@@ -367,10 +394,10 @@ jobs:
           gh api "repos/$REPO/statuses/$head_sha" -X POST \
             -f context='review' -f state="$state" -f description="$desc" -f target_url="$RUN_URL"
           echo "state=$state" >> "$GITHUB_OUTPUT"
-          echo "description=$desc" >> "$GITHUB_OUTPUT"
 
-      # A push while this review runs makes a new PR head. push-status gave it no
-      # status, because this review was not finished then.
+      # A push while this review runs makes a new PR head. This step gives that
+      # head the result of this review, if the head has no review status or only
+      # a status copied from an earlier commit.
       - name: Post review status on the live PR head
         if: >-
           always() && github.event_name == 'pull_request' &&
@@ -381,7 +408,6 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REVIEWED_SHA: ${{ github.event.pull_request.head.sha }}
           STATE: ${{ steps.review-status.outputs.state }}
-          DESCRIPTION: ${{ steps.review-status.outputs.description }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -390,11 +416,19 @@ jobs:
             echo "The PR head did not change during the review."
             exit 0
           fi
-          states=$(gh api --paginate "repos/$REPO/commits/$live_sha/statuses?per_page=100" \
-            --jq '.[] | select(.context == "review") | .state')
-          if [ -n "$states" ]; then
-            echo "The live PR head has a review status already."
-            exit 0
-          fi
+          # A description that ends with "on an earlier commit" shows a copy from
+          # an earlier review. This review is newer, so its result replaces it.
+          current=$(gh api "repos/$REPO/commits/$live_sha/status" \
+            --jq '.statuses[] | select(.context == "review") | .description')
+          case "$current" in
+            '' | *'on an earlier commit') ;;
+            *)
+              echo "The live PR head has a review status already: $current"
+              exit 0 ;;
+          esac
+          case "$STATE" in
+            success) description="Claude review completed on an earlier commit" ;;
+            *) description="Claude review failed on an earlier commit" ;;
+          esac
           gh api "repos/$REPO/statuses/$live_sha" -X POST \
-            -f context='review' -f state="$STATE" -f description="$DESCRIPTION" -f target_url="$RUN_URL"
+            -f context='review' -f state="$STATE" -f description="$description" -f target_url="$RUN_URL"
