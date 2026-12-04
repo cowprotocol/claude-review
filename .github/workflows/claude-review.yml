@@ -38,11 +38,12 @@ on:
         default: false
       propagate_past_review:
         description: >-
-          With `post_review_status`, a `synchronize` or `reopened` event does
-          not start a review: the PR head gets `success` if the newest Claude
-          review succeeded. Add these types to the caller's `pull_request`
-          trigger to keep the status after a push. No effect without
-          `post_review_status`.
+          When this input and `post_review_status` are on, a `synchronize` or
+          `reopened` event does not start a review. The PR head gets
+          `success` if the result of the newest review that ran with this
+          input on is `success`. Add these types to the caller's
+          `pull_request` trigger to keep the status after a push. This input
+          has no effect when `post_review_status` is off.
         type: boolean
         default: false
       allowed_bots:
@@ -334,8 +335,9 @@ jobs:
 
       - name: Read the live PR head
         id: live
-        # An issue_comment event has no PR head. A pull_request event needs
-        # the live PR head only for the copy to a new PR head.
+        # An issue_comment event has no PR head. On a pull_request event, only
+        # the step that posts on the live PR head uses this SHA. That step runs
+        # only when `propagate_past_review` is on.
         if: >-
           needs.review.result != 'skipped' &&
           (github.event_name == 'issue_comment' || inputs.propagate_past_review)

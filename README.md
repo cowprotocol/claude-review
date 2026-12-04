@@ -26,9 +26,9 @@ What the review checks in a repository belongs in that repository's
 
 Inputs: `runner`, `model`, `max_turns`, `extra_allowed_tools`, `mcp_config`
 (JSON, `${VAR}` placeholders), `post_review_status`, `propagate_past_review`
-(needs `post_review_status`; keeps the status of the newest successful review
-on new PR heads), `allowed_bots` (bot logins whose PRs are reviewed; never
-`*`). Secrets:
+(needs `post_review_status`; a push gives the new PR head `success`, with no
+new review, if the newest review succeeded), `allowed_bots` (bot logins whose
+PRs are reviewed; never `*`). Secrets:
 `CLAUDE_CODE_OAUTH_TOKEN` (required), `MCP_CI_BEARER_STAGING`,
 `MCP_CI_BEARER_PROD`, `LINEAR_API_KEY`.
 
